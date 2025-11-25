@@ -9,6 +9,13 @@ import numpy as np
 from rgcn.layers import UnionRGCNLayer, RGCNBlockLayer
 from src.model import BaseRGCN
 from src.decoder import *
+from src.fuzzy_modules import (
+    LocalFuzzyInformationEncoder,
+    GlobalFuzzyInformationEncoder,
+    DualGateInference,
+    build_history_index,
+    candidate_fuzzy_credibility,
+)
 
 
 class RGCNCell(BaseRGCN):
@@ -104,7 +111,19 @@ class RecurrentRGCN(nn.Module):
         self.dynamic_emb = torch.nn.Parameter(torch.Tensor(num_ents, h_dim), requires_grad=True).float()
         torch.nn.init.normal_(self.dynamic_emb)
         
-
+        # fuzzy local/global encoders (Methodology Sec. 4.2 & 4.3)
+        self.local_fuzzy_encoder = LocalFuzzyInformationEncoder(h_dim, num_rels * 2, dropout=dropout, layer_norm=layer_norm)
+        self.global_fuzzy_encoder = GlobalFuzzyInformationEncoder(h_dim, time_interval, layer_norm=layer_norm, dropout=dropout)
+        self.inference_module = DualGateInference(h_dim, layer_norm=layer_norm)
+        self.membership_regressor = nn.Sequential(
+            nn.Linear(h_dim, h_dim),
+            nn.ReLU(),
+            nn.Linear(h_dim, 1),
+            nn.Sigmoid(),
+        )
+        self.credibility_weight = nn.Parameter(torch.tensor(0.5))
+        self.temporal_decay = nn.Parameter(torch.tensor(5.0))
+        
         self.weight_t1 = nn.parameter.Parameter(torch.randn(1, h_dim))
         self.bias_t1 = nn.parameter.Parameter(torch.randn(1, h_dim))
         self.weight_t2 = nn.parameter.Parameter(torch.randn(1, h_dim))
@@ -161,6 +180,48 @@ class RecurrentRGCN(nn.Module):
         else:
             raise NotImplementedError 
 
+    def _prepare_history_triples(self, history_triples, device):
+        if history_triples is None:
+            return []
+        tensors = []
+        for snap in history_triples:
+            if isinstance(snap, np.ndarray):
+                snap_t = torch.from_numpy(snap).float().to(device)
+            else:
+                snap_t = snap.float().to(device)
+            if snap_t.dim() == 1:
+                snap_t = snap_t.unsqueeze(0)
+            tensors.append(snap_t)
+        return tensors
+
+    def _compute_fuzzy_representations(self, history_graphs, history_triples, entity_emb, rel_emb, queries):
+        device = entity_emb.device
+        history_graphs = [g.to(device) for g in history_graphs] if history_graphs else []
+        local_repr, _ = self.local_fuzzy_encoder(history_graphs, entity_emb, rel_emb, queries)
+        global_repr, _ = self.global_fuzzy_encoder(history_triples, entity_emb, rel_emb, queries)
+        fused, gate_l, gate_g = self.inference_module(local_repr, global_repr, rel_emb[queries[:, 1]])
+        return fused, local_repr, global_repr
+
+    def _build_credibility_prior(self, history_triples, queries):
+        if history_triples is None or len(history_triples) == 0:
+            return torch.zeros((queries.size(0), self.num_ents), device=self.dynamic_emb.device)
+        index = build_history_index(history_triples)
+        priors = []
+        for q in queries.tolist():
+            subj, rel, _, t = q
+            rel = rel % self.num_rels
+            cred = candidate_fuzzy_credibility(
+                index,
+                int(subj),
+                int(rel),
+                float(t),
+                self.num_ents,
+                decay=float(self.temporal_decay.item()),
+                device=self.dynamic_emb.device,
+            )
+            priors.append(cred)
+        return torch.stack(priors, dim=0)
+
     def forward(self, g_list, static_graph, use_cuda):
         gate_list = []
         degree_list = []
@@ -202,7 +263,7 @@ class RecurrentRGCN(nn.Module):
         return history_embs, static_emb, self.h_0, gate_list, degree_list
 
 
-    def predict(self, test_graph, num_rels, static_graph, test_triplets, entity_history_vocabulary, rel_history_vocabulary, use_cuda):
+    def predict(self, test_graph, num_rels, static_graph, test_triplets, entity_history_vocabulary, rel_history_vocabulary, use_cuda, history_triples=None):
         self.use_cuda = use_cuda
         with torch.no_grad():
             inverse_test_triplets = test_triplets[:, [2, 1, 0, 3]]
@@ -211,22 +272,28 @@ class RecurrentRGCN(nn.Module):
             
             evolve_embs, _, r_emb, _, _ = self.forward(test_graph, static_graph, use_cuda)
             embedding = F.normalize(evolve_embs[-1]) if self.layer_norm else evolve_embs[-1]
+            history_tensors = self._prepare_history_triples(history_triples, embedding.device)
+            fused_local_global, _, _ = self._compute_fuzzy_representations(test_graph, history_tensors, embedding, r_emb, all_triples)
+            embedding_fused = embedding.clone()
+            embedding_fused[all_triples[:, 0]] = fused_local_global
             time_embs = self.get_init_time(all_triples)
 
-            score_rel_r = self.rel_raw_mode(embedding, r_emb, time_embs, all_triples)
-            score_rel_h = self.rel_history_mode(embedding, r_emb, time_embs, all_triples, rel_history_vocabulary)
-            score_r = self.raw_mode(embedding, r_emb, time_embs, all_triples)
-            score_h = self.history_mode(embedding, r_emb, time_embs, all_triples, entity_history_vocabulary)
+            score_rel_r = self.rel_raw_mode(embedding_fused, r_emb, time_embs, all_triples)
+            score_rel_h = self.rel_history_mode(embedding_fused, r_emb, time_embs, all_triples, rel_history_vocabulary)
+            score_r = self.raw_mode(embedding_fused, r_emb, time_embs, all_triples)
+            score_h = self.history_mode(embedding_fused, r_emb, time_embs, all_triples, entity_history_vocabulary)
 
             score_rel = self.history_rate * score_rel_h + (1 - self.history_rate) * score_rel_r
             score_rel = torch.log(score_rel)
             score = self.history_rate * score_h + (1 - self.history_rate) * score_r
-            score = torch.log(score)
+            score = torch.log(score + 1e-9)
+            cred_prior = self._build_credibility_prior(history_tensors, all_triples)
+            score = torch.log_softmax(score + self.credibility_weight * cred_prior, dim=1)
 
             return all_triples, score, score_rel
 
 
-    def get_loss(self, glist, triples, static_graph, entity_history_vocabulary, rel_history_vocabulary, use_cuda):
+    def get_loss(self, glist, triples, membership, static_graph, entity_history_vocabulary, rel_history_vocabulary, use_cuda, history_triples=None):
         self.use_cuda = use_cuda
         loss_ent = torch.zeros(1).cuda().to(self.gpu) if use_cuda else torch.zeros(1)
         loss_rel = torch.zeros(1).cuda().to(self.gpu) if use_cuda else torch.zeros(1)
@@ -237,23 +304,39 @@ class RecurrentRGCN(nn.Module):
         all_triples = torch.cat([triples, inverse_triples])
         all_triples = all_triples.to(self.gpu)
 
+        if membership is None:
+            m = torch.ones(triples.size(0), dtype=torch.float32).cuda().to(self.gpu) if use_cuda else torch.ones(triples.size(0), dtype=torch.float32)
+        else:
+            m = membership.float().to(self.gpu)
+        all_membership = torch.cat([m, m])
+
         evolve_embs, static_emb, r_emb, _, _ = self.forward(glist, static_graph, use_cuda)
         pre_emb = F.normalize(evolve_embs[-1]) if self.layer_norm else evolve_embs[-1]
+        history_tensors = self._prepare_history_triples(history_triples, pre_emb.device)
+        fused_local_global, _, _ = self._compute_fuzzy_representations(glist, history_tensors, pre_emb, r_emb, all_triples)
+        pre_emb_fused = pre_emb.clone()
+        pre_emb_fused[all_triples[:, 0]] = fused_local_global
         time_embs = self.get_init_time(all_triples)
+        cred_prior = self._build_credibility_prior(history_tensors, all_triples)
 
         if self.entity_prediction:
-            score_r = self.raw_mode(pre_emb, r_emb, time_embs, all_triples)
-            score_h = self.history_mode(pre_emb, r_emb, time_embs, all_triples, entity_history_vocabulary)
+            score_r = self.raw_mode(pre_emb_fused, r_emb, time_embs, all_triples)
+            score_h = self.history_mode(pre_emb_fused, r_emb, time_embs, all_triples, entity_history_vocabulary)
             score_en = self.history_rate * score_h + (1 - self.history_rate) * score_r
-            scores_en = torch.log(score_en)
-            loss_ent += F.nll_loss(scores_en, all_triples[:, 2])
+            scores_en = torch.log_softmax(torch.log(score_en + 1e-9) + self.credibility_weight * cred_prior, dim=1)
+            per_sample = F.nll_loss(scores_en, all_triples[:, 2], reduction='none')
+            loss_ent += torch.sum(per_sample * all_membership) / (per_sample.size(0) + 1e-8)
+            # fuzzy membership regression (Sec. 4.4)
+            membership_pred = self.membership_regressor(fused_local_global[:triples.size(0)]).squeeze(-1)
+            loss_ent += F.mse_loss(membership_pred, m, reduction='mean')
      
         if self.relation_prediction:
-            score_rel_r = self.rel_raw_mode(pre_emb, r_emb, time_embs, all_triples)
-            score_rel_h = self.rel_history_mode(pre_emb, r_emb, time_embs, all_triples, rel_history_vocabulary)
+            score_rel_r = self.rel_raw_mode(pre_emb_fused, r_emb, time_embs, all_triples)
+            score_rel_h = self.rel_history_mode(pre_emb_fused, r_emb, time_embs, all_triples, rel_history_vocabulary)
             score_re = self.history_rate * score_rel_h + (1 - self.history_rate) * score_rel_r
             scores_re = torch.log(score_re)
-            loss_rel += F.nll_loss(scores_re, all_triples[:, 1])
+            per_sample_r = F.nll_loss(scores_re, all_triples[:, 1], reduction='none')
+            loss_rel += torch.sum(per_sample_r * all_membership) / (per_sample_r.size(0) + 1e-8)
 
         if self.use_static:
             if self.discount == 1:
@@ -320,9 +403,3 @@ class RecurrentRGCN(nn.Module):
         score_h = score_global
         score_h = F.softmax(score_h, dim=1)
         return score_h
-
-
-
-
-
-

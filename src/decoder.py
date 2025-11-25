@@ -101,27 +101,3 @@ class TimeConvTransE(torch.nn.Module):
             x = torch.mm(x, e1_embedded_all.transpose(1, 0))
             x = torch.mul(x, partial_embeding)
         return x
-
-    def forward_slow(self, embedding, emb_rel, triplets):
-
-        e1_embedded_all = F.tanh(embedding)
-        batch_size = len(triplets)
-        e1_embedded = e1_embedded_all[triplets[:, 0]].unsqueeze(1)
-        rel_embedded = emb_rel[triplets[:, 1]].unsqueeze(1)
-        stacked_inputs = torch.cat([e1_embedded, rel_embedded], 1)
-        stacked_inputs = self.bn0(stacked_inputs)
-        x = self.inp_drop(stacked_inputs)
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = F.relu(x)
-        x = self.feature_map_drop(x)
-        x = x.view(batch_size, -1)
-        x = self.fc(x)
-        x = self.hidden_drop(x)
-        if batch_size > 1:
-            x = self.bn2(x)
-        x = F.relu(x)
-        e2_embedded = e1_embedded_all[triplets[:, 2]]
-        score = torch.sum(torch.mul(x, e2_embedded), dim=1)
-        pred = score
-        return pred

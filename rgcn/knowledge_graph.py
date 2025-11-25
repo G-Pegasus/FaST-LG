@@ -518,9 +518,14 @@ def _read_triplets_as_list(filename, entity_dict, relation_dict, load_time):
         o = int(triplet[2])
         if load_time:
             st = int(triplet[3])
-            # et = int(triplet[4])
-            # l.append([s, r, o, st, et])
-            l.append([s, r, o, st])
+            if len(triplet) >= 5:
+                try:
+                    mu = float(triplet[4])
+                except:
+                    mu = 1.0
+                l.append([s, r, o, st, mu])
+            else:
+                l.append([s, r, o, st])
         else:
             l.append([s, r, o])
     return l

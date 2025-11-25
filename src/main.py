@@ -49,7 +49,7 @@ def test(model, history_list, test_list, num_rels, num_nodes, use_cuda, all_ans_
 
     for time_idx, test_snap in enumerate(tqdm(test_list)):
         history_glist = [build_sub_graph(num_nodes, num_rels, g, use_cuda, args.gpu) for g in input_list]
-        test_triples_input = torch.LongTensor(test_snap).cuda() if use_cuda else torch.LongTensor(test_snap)
+        test_triples_input = torch.LongTensor(test_snap[:, :4]).cuda() if use_cuda else torch.LongTensor(test_snap[:, :4])
         test_triples_input = test_triples_input.to(args.gpu)
 
         # get history
@@ -82,7 +82,7 @@ def test(model, history_list, test_list, num_rels, num_nodes, use_cuda, all_ans_
             one_hot_tail_seq = one_hot_tail_seq.cuda()
             one_hot_rel_seq = one_hot_rel_seq.cuda()
 
-        test_triples, final_score, final_r_score = model.predict(history_glist, num_rels, static_graph, test_triples_input, one_hot_tail_seq, one_hot_rel_seq, use_cuda)
+        test_triples, final_score, final_r_score = model.predict(history_glist, num_rels, static_graph, test_triples_input, one_hot_tail_seq, one_hot_rel_seq, use_cuda, history_triples=input_list)
 
         mrr_filter_snap_r, mrr_snap_r, rank_raw_r, rank_filter_r = utils.get_total_rank(test_triples, final_r_score, all_ans_r_list[time_idx], eval_bz=1000, rel_predict=1)
         mrr_filter_snap, mrr_snap, rank_raw, rank_filter = utils.get_total_rank(test_triples, final_score, all_ans_list[time_idx], eval_bz=1000, rel_predict=0)
@@ -274,10 +274,15 @@ def run_experiment(args, history_len=None, n_layers=None, dropout=None, n_bases=
 
                 # generate history graph
                 history_glist = [build_sub_graph(num_nodes, num_rels, snap, use_cuda, args.gpu) for snap in input_list]
-                output = [torch.from_numpy(_).long().cuda() for _ in output] if use_cuda else [torch.from_numpy(_).long() for _ in output]
+                # separate triples and membership if present
+                output_np = output[0]
+                triples_long = torch.from_numpy(output_np[:, :4]).long().cuda() if use_cuda else torch.from_numpy(output_np[:, :4]).long()
+                membership = None
+                if output_np.shape[1] >= 5:
+                    membership = torch.from_numpy(output_np[:, 4]).float().cuda() if use_cuda else torch.from_numpy(output_np[:, 4]).float()
 
                 # history load
-                histroy_data = output[0]
+                histroy_data = triples_long
                 inverse_histroy_data = histroy_data[:, [2, 1, 0, 3]]
                 inverse_histroy_data[:, 1] = inverse_histroy_data[:, 1] + num_rels
                 histroy_data = torch.cat([histroy_data, inverse_histroy_data])
@@ -298,7 +303,7 @@ def run_experiment(args, history_len=None, n_layers=None, dropout=None, n_bases=
                     one_hot_tail_seq = one_hot_tail_seq.cuda()
                     one_hot_rel_seq = one_hot_rel_seq.cuda()
 
-                loss_e, loss_r, loss_static = model.get_loss(history_glist, output[0], static_graph, one_hot_tail_seq, one_hot_rel_seq, use_cuda)
+                loss_e, loss_r, loss_static = model.get_loss(history_glist, triples_long, membership, static_graph, one_hot_tail_seq, one_hot_rel_seq, use_cuda, history_triples=input_list)
                 loss = args.task_weight*loss_e + (1-args.task_weight)*loss_r + loss_static
 
                 losses.append(loss.item())
@@ -563,6 +568,4 @@ if __name__ == '__main__':
     else:
         run_experiment(args)
     sys.exit()
-
-
 

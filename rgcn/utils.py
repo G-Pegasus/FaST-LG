@@ -94,11 +94,17 @@ def build_sub_graph(num_nodes, num_rels, triples, use_cuda, gpu):
         in_deg[torch.nonzero(in_deg == 0).view(-1)] = 1
         norm = 1.0 / in_deg
         return norm
-    # print(triples.shape)
-    triples = triples[:, :3]
-    src, rel, dst = triples.transpose()
+    # keep auxiliary columns (timestamp, membership) if available
+    triples_arr = triples
+    base_triples = triples_arr[:, :3].astype(np.int64)
+    time_col = np.asarray(triples_arr[:, 3], dtype=np.int64) if triples_arr.shape[1] > 3 else np.zeros(len(base_triples))
+    membership_col = np.asarray(triples_arr[:, 4], dtype=np.float32) if triples_arr.shape[1] > 4 else np.ones(len(base_triples))
+
+    src, rel, dst = base_triples.transpose()
     src, dst = np.concatenate((src, dst)), np.concatenate((dst, src))
     rel = np.concatenate((rel, rel + num_rels))
+    time_feat = np.concatenate((time_col, time_col))
+    membership_feat = np.concatenate((membership_col, membership_col))
 
     g = dgl.DGLGraph()
     g.add_nodes(num_nodes)
@@ -108,8 +114,10 @@ def build_sub_graph(num_nodes, num_rels, triples, use_cuda, gpu):
     g.ndata.update({'id': node_id, 'norm': norm.view(-1, 1)})
     g.apply_edges(lambda edges: {'norm': edges.dst['norm'] * edges.src['norm']})
     g.edata['type'] = torch.LongTensor(rel)
+    g.edata['timestamp'] = torch.LongTensor(time_feat)
+    g.edata['membership'] = torch.tensor(membership_feat, dtype=torch.float32)
 
-    uniq_r, r_len, r_to_e = r2e(triples, num_rels)
+    uniq_r, r_len, r_to_e = r2e(base_triples, num_rels)
     g.uniq_r = uniq_r
     g.r_to_e = r_to_e
     g.r_len = r_len
@@ -236,7 +244,7 @@ def load_all_answers(total_data, num_rel):
     # objects for all (subject, rel) queries
     all_subjects, all_objects = {}, {}
     for line in total_data:
-        s, r, o = line[: 3]
+        s, r, o = int(line[0]), int(line[1]), int(line[2])
         add_subject(s, o, r, all_subjects, num_rel=num_rel)
         add_object(s, o, r, all_objects, num_rel=0)
     return all_objects, all_subjects
@@ -254,7 +262,7 @@ def load_all_answers_for_filter(total_data, num_rel, rel_p=False):
 
     all_ans = {}
     for line in total_data:
-        s, r, o = line[: 3]
+        s, r, o = int(line[0]), int(line[1]), int(line[2])
         if rel_p:
             add_relation(s, o, r, all_ans)
             add_relation(o, s, r + num_rel, all_ans)
@@ -326,7 +334,7 @@ def load_data(dataset, bfs_level=3, relabel=False):
     elif dataset in ['FB15k', 'wn18', 'FB15k-237']:
         return knwlgrh.load_link(dataset)
     elif dataset in ['ICEWS18', 'ICEWS14', "GDELT", "SMALL", "ICEWS14s", "ICEWS05-15","YAGO",
-                     "WIKI"]:
+                     "WIKI", 'ICEWS18-Fuzzy', 'ICEWS05-15-Fuzzy', 'GDELT-Fuzzy']:
         return knwlgrh.load_from_local("../data", dataset)
     else:
         raise ValueError('Unknown dataset: {}'.format(dataset))
